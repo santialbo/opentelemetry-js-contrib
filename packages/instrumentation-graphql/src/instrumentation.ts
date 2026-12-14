@@ -15,6 +15,13 @@ import type * as graphqlTypes from 'graphql';
 import { SpanNames } from './enum';
 import { AttributeNames } from './enums/AttributeNames';
 import { OTEL_GRAPHQL_DATA_SYMBOL } from './symbols';
+import {
+  ChannelOwner,
+  addChannelOwner,
+  createChannelOwner,
+  removeChannelOwner,
+  updateChannelSubscriptions,
+} from './tracing-channels';
 
 import {
   executeFunctionWithObj,
@@ -33,6 +40,8 @@ import {
   endSpan,
   getOperation,
   isPromise,
+  updateParseSpan,
+  updateValidateSpan,
   wrapFieldResolver,
   wrapFields,
 } from './utils';
@@ -56,12 +65,46 @@ const DEFAULT_CONFIG: GraphQLInstrumentationParsedConfig = {
 const supportedVersions = ['>=14.0.0 <17'];
 
 export class GraphQLInstrumentation extends InstrumentationBase<GraphQLInstrumentationParsedConfig> {
+  declare private _channelOwner: ChannelOwner | undefined;
+
   constructor(config: GraphQLInstrumentationConfig = {}) {
     super(PACKAGE_NAME, PACKAGE_VERSION, { ...DEFAULT_CONFIG, ...config });
   }
 
+  override enable(): void {
+    super.enable();
+    // The super-class constructor calls this method before the constructor
+    // of this class runs, so the field can be unset here.
+    this._channelOwner ??= createChannelOwner({
+      tracer: () => this.tracer,
+      getConfig: () => this.getConfig(),
+      createExecuteSpan: (operation, document, variableValues) =>
+        this._createExecuteSpan(
+          operation,
+          document,
+          operation.name?.value,
+          variableValues
+        ),
+      endExecuteSpan: (span, result) =>
+        this._handleExecutionResult(
+          span,
+          undefined,
+          result as graphqlTypes.ExecutionResult | undefined
+        ),
+    });
+    addChannelOwner(this._channelOwner);
+  }
+
+  override disable(): void {
+    super.disable();
+    if (this._channelOwner) {
+      removeChannelOwner(this._channelOwner);
+    }
+  }
+
   override setConfig(config: GraphQLInstrumentationConfig = {}) {
     super.setConfig({ ...DEFAULT_CONFIG, ...config });
+    updateChannelSubscriptions();
   }
 
   protected init() {
@@ -185,7 +228,9 @@ export class GraphQLInstrumentation extends InstrumentationBase<GraphQLInstrumen
 
         const span = instrumentation._createExecuteSpan(
           operation,
-          processedArgs
+          processedArgs.document,
+          processedArgs.operationName,
+          processedArgs.variableValues
         );
 
         processedArgs.contextValue[OTEL_GRAPHQL_DATA_SYMBOL] = {
@@ -328,14 +373,7 @@ export class GraphQLInstrumentation extends InstrumentationBase<GraphQLInstrumen
           return original.call(obj, source, options);
         },
         (err, result) => {
-          if (result) {
-            const operation = getOperation(result);
-            if (!operation) {
-              span.updateName(SpanNames.SCHEMA_PARSE);
-            } else if (result.loc) {
-              addSpanSource(span, result.loc, config.allowValues);
-            }
-          }
+          updateParseSpan(span, result, config.allowValues);
           endSpan(span, err);
         }
       );
@@ -366,15 +404,7 @@ export class GraphQLInstrumentation extends InstrumentationBase<GraphQLInstrumen
           );
         },
         (err, errors) => {
-          if (!documentAST.loc) {
-            span.updateName(SpanNames.SCHEMA_VALIDATE);
-          }
-          if (errors && errors.length) {
-            span.recordException({
-              name: AttributeNames.ERROR_VALIDATION_NAME,
-              message: JSON.stringify(errors),
-            });
-          }
+          updateValidateSpan(span, documentAST, errors);
           endSpan(span, err);
         }
       );
@@ -383,7 +413,9 @@ export class GraphQLInstrumentation extends InstrumentationBase<GraphQLInstrumen
 
   private _createExecuteSpan(
     operation: graphqlTypes.DefinitionNode | undefined,
-    processedArgs: graphqlTypes.ExecutionArgs
+    document: graphqlTypes.DocumentNode | undefined,
+    requestedOperationName: Maybe<string>,
+    variableValues: Maybe<{ readonly [key: string]: unknown }>
   ): Span {
     const config = this.getConfig();
 
@@ -407,8 +439,8 @@ export class GraphQLInstrumentation extends InstrumentationBase<GraphQLInstrumen
       }
     } else {
       let operationName = ' ';
-      if (processedArgs.operationName) {
-        operationName = ` "${processedArgs.operationName}" `;
+      if (requestedOperationName) {
+        operationName = ` "${requestedOperationName}" `;
       }
       operationName = OPERATION_NOT_SUPPORTED.replace(
         '$operationName$',
@@ -417,12 +449,12 @@ export class GraphQLInstrumentation extends InstrumentationBase<GraphQLInstrumen
       span.setAttribute(AttributeNames.OPERATION_NAME, operationName);
     }
 
-    if (processedArgs.document?.loc) {
-      addSpanSource(span, processedArgs.document.loc, config.allowValues);
+    if (document?.loc) {
+      addSpanSource(span, document.loc, config.allowValues);
     }
 
-    if (processedArgs.variableValues && config.allowValues) {
-      addInputVariableAttributes(span, processedArgs.variableValues);
+    if (variableValues && config.allowValues) {
+      addInputVariableAttributes(span, variableValues);
     }
 
     return span;

@@ -21,7 +21,21 @@ npm install @opentelemetry/instrumentation-graphql
 
 ### Supported Versions
 
-- [`graphql`](https://www.npmjs.com/package/graphql) versions `>=14.0.0 <17`
+- [`graphql`](https://www.npmjs.com/package/graphql) versions `>=14.0.0 <18`
+
+The instrumentation uses two mechanisms:
+
+- For `graphql` versions `>=14.0.0 <17`, it patches `parse`, `validate` and `execute`, and wraps the field resolvers.
+- For `graphql` versions `>=17.0.0 <18`, it subscribes to the [tracing channels](https://nodejs.org/api/diagnostics_channel.html#class-tracingchannel) that `graphql` publishes (`graphql:parse`, `graphql:validate`, `graphql:execute:rootSelectionSet` and `graphql:resolve`). It does not patch `graphql`. The execute span covers each execution of an operation, including `graphqlSync` and `experimentalExecuteRootSelectionSet`, which Apollo Server 6 calls instead of `execute`.
+
+With `graphql` 17, the instrumentation propagates the context with `context.attach()` of `@opentelemetry/api`. A context manager that implements `attach()` is necessary, such as the `AsyncLocalStorageContextManager` of `@opentelemetry/context-async-hooks` 3.x. Without one, the instrumentation creates the parse, validate and execute spans, but no resolver spans.
+
+Differences with `graphql` 17:
+
+- The `graphql:resolve` channel does not give the source object of a field. With `ignoreTrivialResolveSpans`, the instrumentation skips each field that uses the default resolver, also when the value of the property is a function, and also when `execute` gets a custom `fieldResolver`.
+- Resolver spans have no `graphql.source` attribute, because the `graphql:resolve` channel does not give the field nodes.
+- With incremental delivery (`@defer` and `@stream`), the execute span ends at the initial result, and `responseHook` receives the incremental result object (`{ initialResult, subsequentResults }`).
+- When `graphql` rejects the execution arguments (for example, an unknown operation name or invalid variables), it does not execute the operation, and the instrumentation creates no execute span.
 
 ## Usage
 

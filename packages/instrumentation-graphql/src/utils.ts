@@ -13,6 +13,7 @@ import {
   GraphQLField,
   GraphQLPath,
   ObjectWithGraphQLData,
+  OtelGraphQLData,
   OtelPatched,
   Maybe,
 } from './internal-types';
@@ -47,7 +48,7 @@ function addInputVariableAttribute(span: Span, key: string, variable: any) {
 
 export function addInputVariableAttributes(
   span: Span,
-  variableValues: { [key: string]: any }
+  variableValues: { readonly [key: string]: unknown }
 ) {
   Object.entries(variableValues).forEach(([key, value]) => {
     addInputVariableAttribute(span, key, value);
@@ -65,55 +66,64 @@ export function addSpanSource(
   span.setAttribute(AttributeNames.SOURCE, source);
 }
 
-function createFieldIfNotExists(
+export interface ResolveFieldDetails {
+  fieldName: string;
+  fieldType: string;
+  parentName: string;
+  getFieldNode?: () => graphqlTypes.FieldNode | undefined;
+}
+
+/**
+ * Returns the span of a resolver call: a new span, the span of a merged item
+ * that already exists, or the span of the nearest parent when the field is
+ * deeper than the configured depth. Only a new span must be ended by the caller.
+ */
+export function getResolveSpan(
   tracer: Tracer,
-  getConfig: () => GraphQLInstrumentationParsedConfig,
-  contextValue: any,
-  info: graphqlTypes.GraphQLResolveInfo,
+  config: GraphQLInstrumentationParsedConfig,
+  data: OtelGraphQLData,
+  details: ResolveFieldDetails,
   path: string[]
-): {
-  field: GraphQLField;
-  spanAdded: boolean;
-} {
-  let field = getField(contextValue, path);
-  if (field) {
-    return { field, spanAdded: false };
+): { span: Span; shouldEndSpan: boolean } {
+  const depth = path.filter((item: any) => typeof item === 'string').length;
+  if (config.depth >= 0 && config.depth < depth) {
+    return { span: getParentFieldSpan(data, path), shouldEndSpan: false };
   }
 
-  const config = getConfig();
+  const existingField = getField(data, path);
+  if (existingField) {
+    return { span: existingField.span, shouldEndSpan: false };
+  }
+
   const parentSpan = config.flatResolveSpans
-    ? getRootSpan(contextValue)
-    : getParentFieldSpan(contextValue, path);
+    ? data.span
+    : getParentFieldSpan(data, path);
+  const span = createResolverSpan(
+    tracer,
+    config,
+    data,
+    details,
+    path,
+    parentSpan
+  );
+  addField(data, path, { span });
 
-  field = {
-    span: createResolverSpan(
-      tracer,
-      getConfig,
-      contextValue,
-      info,
-      path,
-      parentSpan
-    ),
-  };
-
-  addField(contextValue, path, field);
-
-  return { field, spanAdded: true };
+  return { span, shouldEndSpan: true };
 }
 
 function createResolverSpan(
   tracer: Tracer,
-  getConfig: () => GraphQLInstrumentationParsedConfig,
-  contextValue: any,
-  info: graphqlTypes.GraphQLResolveInfo,
+  config: GraphQLInstrumentationParsedConfig,
+  data: OtelGraphQLData,
+  details: ResolveFieldDetails,
   path: string[],
-  parentSpan?: Span
+  parentSpan: Span
 ): Span {
   const attributes: SpanAttributes = {
-    [AttributeNames.FIELD_NAME]: info.fieldName,
+    [AttributeNames.FIELD_NAME]: details.fieldName,
     [AttributeNames.FIELD_PATH]: path.join('.'),
-    [AttributeNames.FIELD_TYPE]: info.returnType.toString(),
-    [AttributeNames.PARENT_NAME]: info.parentType.name,
+    [AttributeNames.FIELD_TYPE]: details.fieldType,
+    [AttributeNames.PARENT_NAME]: details.parentName,
   };
 
   const span = tracer.startSpan(
@@ -121,25 +131,53 @@ function createResolverSpan(
     {
       attributes,
     },
-    parentSpan ? trace.setSpan(context.active(), parentSpan) : undefined
+    trace.setSpan(context.active(), parentSpan)
   );
 
-  const document = contextValue[OTEL_GRAPHQL_DATA_SYMBOL].source;
-  const fieldNode = info.fieldNodes.find(
-    fieldNode => fieldNode.kind === 'Field'
-  );
-
+  const fieldNode = details.getFieldNode?.();
   if (fieldNode) {
     addSpanSource(
       span,
-      document.loc,
-      getConfig().allowValues,
+      data.source?.loc,
+      config.allowValues,
       fieldNode.loc?.start,
       fieldNode.loc?.end
     );
   }
 
   return span;
+}
+
+export function updateParseSpan(
+  span: Span,
+  document: graphqlTypes.DocumentNode | undefined,
+  allowValues: boolean
+): void {
+  if (!document) {
+    return;
+  }
+  const operation = getOperation(document);
+  if (!operation) {
+    span.updateName(SpanNames.SCHEMA_PARSE);
+  } else if (document.loc) {
+    addSpanSource(span, document.loc, allowValues);
+  }
+}
+
+export function updateValidateSpan(
+  span: Span,
+  document: graphqlTypes.DocumentNode,
+  errors: ReadonlyArray<graphqlTypes.GraphQLError> | undefined
+): void {
+  if (!document.loc) {
+    span.updateName(SpanNames.SCHEMA_VALIDATE);
+  }
+  if (errors && errors.length) {
+    span.recordException({
+      name: AttributeNames.ERROR_VALIDATION_NAME,
+      message: JSON.stringify(errors),
+    });
+  }
 }
 
 export function endSpan(span: Span, error?: Error): void {
@@ -172,29 +210,27 @@ export function getOperation(
   }
 }
 
-function addField(contextValue: any, path: string[], field: GraphQLField) {
-  return (contextValue[OTEL_GRAPHQL_DATA_SYMBOL].fields[path.join('.')] =
-    field);
+function addField(data: OtelGraphQLData, path: string[], field: GraphQLField) {
+  data.fields[path.join('.')] = field;
 }
 
-function getField(contextValue: any, path: string[]): GraphQLField {
-  return contextValue[OTEL_GRAPHQL_DATA_SYMBOL].fields[path.join('.')];
+function getField(
+  data: OtelGraphQLData,
+  path: string[]
+): GraphQLField | undefined {
+  return data.fields[path.join('.')];
 }
 
-function getParentFieldSpan(contextValue: any, path: string[]): Span {
+function getParentFieldSpan(data: OtelGraphQLData, path: string[]): Span {
   for (let i = path.length - 1; i > 0; i--) {
-    const field = getField(contextValue, path.slice(0, i));
+    const field = getField(data, path.slice(0, i));
 
     if (field) {
       return field.span;
     }
   }
 
-  return getRootSpan(contextValue);
-}
-
-function getRootSpan(contextValue: any): Span {
-  return contextValue[OTEL_GRAPHQL_DATA_SYMBOL].span;
+  return data.span;
 }
 
 function pathToArray(mergeItems: boolean, path: GraphQLPath): string[] {
@@ -356,7 +392,7 @@ function isGraphQLObjectType(
   return 'getFields' in type && typeof type.getFields === 'function';
 }
 
-const handleResolveSpanError = (
+export const handleResolveSpanError = (
   resolveSpan: Span,
   err: any,
   shouldEndSpan: boolean
@@ -372,7 +408,7 @@ const handleResolveSpanError = (
   resolveSpan.end();
 };
 
-const handleResolveSpanSuccess = (
+export const handleResolveSpanSuccess = (
   resolveSpan: Span,
   shouldEndSpan: boolean
 ) => {
@@ -429,27 +465,24 @@ export function wrapFieldResolver<TSource = any, TContext = any, TArgs = any>(
       }
     }
 
-    if (!contextValue[OTEL_GRAPHQL_DATA_SYMBOL]) {
+    const data = contextValue[OTEL_GRAPHQL_DATA_SYMBOL];
+    if (!data) {
       return fieldResolver.call(this, source, args, contextValue, info);
     }
     const path = pathToArray(config.mergeItems, info && info.path);
-    const depth = path.filter((item: any) => typeof item === 'string').length;
-
-    let span: Span;
-    let shouldEndSpan = false;
-    if (config.depth >= 0 && config.depth < depth) {
-      span = getParentFieldSpan(contextValue, path);
-    } else {
-      const { field, spanAdded } = createFieldIfNotExists(
-        tracer,
-        getConfig,
-        contextValue,
-        info,
-        path
-      );
-      span = field.span;
-      shouldEndSpan = spanAdded;
-    }
+    const { span, shouldEndSpan } = getResolveSpan(
+      tracer,
+      config,
+      data,
+      {
+        fieldName: info.fieldName,
+        fieldType: info.returnType.toString(),
+        parentName: info.parentType.name,
+        getFieldNode: () =>
+          info.fieldNodes.find(fieldNode => fieldNode.kind === 'Field'),
+      },
+      path
+    );
 
     return context.with(trace.setSpan(context.active(), span), () => {
       try {

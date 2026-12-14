@@ -29,6 +29,7 @@
     "prepublishOnly": "npm run compile",
     "tdd": "npm test -- --watch --watch-files \"**/*.ts\"",
     "test": "nyc --no-clean mocha 'test/**/*.test.ts'",
+    "test-tracing-channels": "nyc --no-clean mocha 'test/graphql-tracing-channels.test.ts'",
     "test-all-versions": "tav",
     "version:update": "node ../../scripts/version-update.js",
     "watch": "tsdown --watch --no-clean"
@@ -59,9 +60,11 @@
   },
   "devDependencies": {
     "@opentelemetry/api": "^1.10.0",
+    "@opentelemetry/context-async-hooks": "^3.0.0",
     "@opentelemetry/sdk-trace": "^3.0.0",
     "@opentelemetry/semantic-conventions": "^1.27.0",
-    "graphql": "^16.5.0"
+    "graphql": "^16.5.0",
+    "graphql17": "npm:graphql@^17.1.0"
   },
   "dependencies": {
     "@opentelemetry/instrumentation": "^0.302.0"

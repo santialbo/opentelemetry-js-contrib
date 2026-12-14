@@ -13,7 +13,7 @@ export function assertResolveSpan(
   fieldName: string,
   fieldPath: string,
   fieldType: string,
-  source: string,
+  source: string | undefined,
   parentName: string,
   parentSpanId?: string
 ) {

@@ -72,7 +72,7 @@ export interface GraphQLField {
   span: api.Span;
 }
 
-interface OtelGraphQLData {
+export interface OtelGraphQLData {
   source?: any;
   span: api.Span;
   fields: { [key: string]: GraphQLField };
